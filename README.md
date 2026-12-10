@@ -53,26 +53,45 @@ The automation passes Wallet notification text to ChatGPT for extraction. Any no
    https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit
    ```
 
-The current script writes expense name, category, and amount to **columns A–C**, and reads category totals from **columns E–F**. Keep that layout and the template's formulas intact. The widget expects the last summary row to contain the overall total.
+`setupTemplate()` (step 2) builds this layout in the `Template` tab, so you don't need to create it by hand:
 
-The Wallet prompt uses these seven categories: **F&B, Health, Shopping, Transport, Gift, Education, and Entertainment**. You can customize them, but the category names in the spreadsheet and the ChatGPT prompt must match exactly.
+| Columns | Contents |
+| --- | --- |
+| A | **Date**: written automatically when an expense is saved |
+| B | **Name** |
+| C | **Category**: a dropdown limited to the categories in column I |
+| D | **Amount Paid** |
+| E | **Split**: how many people share the cost. Leave blank if it's just you |
+| F | **My Share**: `Amount Paid ÷ Split` (one formula in F2; don't type in this column) |
+| G | **Type**: `Fixed` for recurring costs, blank for everything else |
+| I–L | **Category · Spent · Budget · Left**, followed by **Total**, **Fixed** and **Variable** rows |
+
+Category totals add up **My Share**, so split bills only count your part. Type a monthly budget for any category in column K of `Template`, and the **Left** column turns red when you overspend. Leave a budget blank to skip it.
+
+The default categories are **F&B, Bills, Shopping, Gift, Transport, Health, Rent, Entertainment, Driving, Education and Other**. You can rename, add or remove categories in column I of `Template`. Keep the ChatGPT prompt's list identical to it: an expense whose category isn't in the sheet is saved as **Other**, and the response includes a `warning`.
+
+#### Recurring costs
+
+Put fixed monthly costs (rent, subscriptions, phone plan, transport pass) in the `Recurring` tab: **Name · Category · Amount · Split**. Each new month's tab starts with these rows already added and marked `Fixed`, so the summary can show your **Variable** (day-to-day) spending separately from fixed costs.
 
 ### 2. Configure Google Apps Script
 
 1. Create a project in [Google Apps Script](https://script.google.com/home/projects/create).
 2. Replace the default `Code.gs` contents with [Code.gs](./Code.gs) from this repository.
-3. Replace `<SHEET_ID>` with your copied spreadsheet ID.:
+3. Replace `<SHEET_ID>` with your copied spreadsheet ID:
 
    ```javascript
    var SHEET_ID = "YOUR_SPREADSHEET_ID"
    ```
 
-4. Save the project, select `createNewSheet`, and run it. Authorize access when prompted.
-5. Confirm that a tab named for the current month, such as `September 2026`, appears in the spreadsheet.
+4. Open **Project Settings** (gear icon) and set **Time zone** to your own, for example `(GMT+08:00) Singapore`. Month names, the `Total YYYY` tab and time-driven triggers all use this time zone.
+5. Optional but recommended: in **Project Settings → Script properties**, add a property named `API_TOKEN` with a long random value. Once it's set, every request must include that value as `Token` (see steps 4 and 6).
+6. Save the project, select `setupTemplate`, and run it. Authorize access when prompted.
+7. Select `createNewSheet` and run it. Confirm that a tab named for the current month, such as `September 2026`, appears with your recurring rows.
 
-The code uses Singapore time (`SGT`) to choose the current month and year. If you need a different time zone, update the `Utilities.formatDate` calls consistently and align the project's time zone with them.
+`setupTemplate` rebuilds `Template` in the layout above, creates the `Recurring` tab, and converts the current month's tab if it already exists. Before converting an existing tab, it saves a copy named `<tab name> (backup)`. It keeps your categories, budgets and entries, so it's safe to run again.
 
-Create the current month's tab before testing either endpoint. The current `doPost` and `doGet` handlers have a variable-shadowing issue when the tab is missing, so their automatic creation fallback does not complete the first request successfully.
+Both `doPost` and `doGet` create the current month's tab from `Template` if it is missing, then continue processing the request.
 
 ### 3. Deploy the web app
 
@@ -82,7 +101,7 @@ Create the current month's tab before testing either endpoint. The current `doPo
 
 Use that URL in both the shortcut and the widget. The `/dev` test URL is limited to script editors; see [Google's web app deployment guide](https://developers.google.com/apps-script/guides/web).
 
-The current backend has no authentication check. Anyone with its deployment URL can submit expenses and read the category summary. Use your own deployment URL and avoid publishing it.
+Without an `API_TOKEN` script property, anyone with your deployment URL can submit expenses and read your category summary. Set a token (step 2) and keep both the URL and the token private.
 
 ### 4. Configure the shortcut and Wallet automation
 
@@ -92,8 +111,8 @@ The current backend has no authentication check. Anyone with its deployment URL 
 2. Open the imported shortcut and replace the Apps Script URL in **Get Contents of URL** with your own deployed `/exec` URL. Use method **POST** and request body **Form**, with the field mapping below.
 3. Connect your Wallet automation to **AutomatedTracker**. Check the imported actions and place the extraction steps below before the POST, either in the automation or in the shortcut. Pass the extracted dictionary to the shortcut if the automation performs the extraction.
 4. In the **Text** action, insert the notification's **Subtitle** for the merchant name and **Body** for the amount, using the prompt below.
-5. Pass **Text** to **Use ChatGPT**, then pass its **Response** to **Get Dictionary from**. Read `name`, `amount`, and `category` from the resulting dictionary and map them to the POST fields.
-6. To reproduce the status message, add **Show Notification** with the title `Tracked` and body `name : amount`, inserting both dictionary values as variables. Place it after the submission, and check the sheet to confirm the expense was saved.
+5. Pass **Text** to **Use ChatGPT**, then pass its **Response** to **Get Dictionary from**. Read `name`, `amount`, and `category` from the resulting dictionary and map them to the POST fields. If you set `API_TOKEN`, add a `Token` form field containing it.
+6. After **Get Contents of URL**, add **Get Dictionary Value** for the key `error`, then **If** it *has any value*: **Show Notification** `Not tracked` with that error. **Otherwise**: **Show Notification** `Tracked` with body `name : amount`. The backend always replies with JSON, and a rejected expense (for example, an amount that isn't a number) comes back with an `error` field.
 7. Test the flow with sample notification values, then test it through the Wallet automation on your device.
 
 The notification fields used by the prompt are:
@@ -102,7 +121,7 @@ The notification fields used by the prompt are:
 | --- | --- | --- |
 | **Subtitle** | `name` | Merchant name only |
 | **Body** | `amount` | Transaction amount with currency symbols and surrounding text removed |
-| Both fields, interpreted by ChatGPT | `category` | One of the seven allowed categories |
+| Both fields, interpreted by ChatGPT | `category` | One of the allowed categories |
 
 If you use Apple's **Transaction** trigger, select the relevant card and inspect the input it provides before mapping it to the prompt. The notification-based setup above requires access to **Subtitle** and **Body**.
 
@@ -115,12 +134,16 @@ Use this prompt in the **Text** action. `Notification (Subtitle)` and `Notificat
 ```text
 Categorise this expense into exactly one of these categories:
 F&B
-Health
+Bills
 Shopping
-Transport
 Gift
-Education
+Transport
+Health
+Rent
 Entertainment
+Driving
+Education
+Other
 
 name: Notification (Subtitle)
 amount: Notification (Body)
@@ -141,19 +164,21 @@ For example, a subtitle of `Example Cafe` and a body of `You spent S$12.50` coul
 
 The extraction flow is **Text → Use ChatGPT → Get Dictionary from Response**. Use the resulting dictionary values in **Get Contents of URL** to save the expense, then display the `Tracked` notification.
 
-Before posting, check that the dictionary contains a merchant name, a numeric amount, and one of the seven categories. Stop the shortcut if the response cannot be parsed or the fields are missing. A numeric value may display as `12.5` after parsing even if ChatGPT returns `12.50`; use number formatting wherever two decimal places need to be displayed.
+The backend also checks every request: it rejects a missing name or an amount that isn't a positive number, matches categories case-insensitively, and saves unknown categories as **Other**. Still stop the shortcut if ChatGPT's response cannot be parsed. A numeric value may display as `12.5` after parsing even if ChatGPT returns `12.50`; use number formatting wherever two decimal places need to be displayed.
 
 #### Fields sent to Apps Script
 
 | Extracted value | POST form field | Example | Sheet column |
 | --- | --- | --- | --- |
-| `name` | `Expense` | `Example Cafe` | A |
-| `amount` | `Amount` | `12.50` | C |
-| `category` | `Category` | `F&B` | B |
+| `name` | `Expense` | `Example Cafe` | B |
+| `amount` | `Amount` | `12.50` | D |
+| `category` | `Category` | `F&B` | C |
+| *(optional)* number of people | `Split` | `2` | E |
+| *(if `API_TOKEN` is set)* your token | `Token` | `your-token` | – |
 
 Field names are case-sensitive. Send **form fields**, not a raw JSON body: `doPost(e)` reads `e.parameter`. The JSON object above is the intermediate ChatGPT response, which the shortcut maps to those form fields.
 
-The backend title-cases the expense name and saves the row in the month when the request is received. It does not store the notification's original timestamp or currency, or detect duplicate submissions.
+The backend title-cases the expense name, writes the date and time it received the request into column A, and saves the row in that month's tab. It does not store the notification's original timestamp or currency, or detect duplicate submissions.
 
 ### 5. Schedule monthly sheet creation
 
@@ -168,24 +193,38 @@ In Apps Script, open **Triggers → Add Trigger** and configure:
 | Day | 1st |
 | Time | Midnight–1 a.m., using the project's time zone |
 
-Run `createNewSheet` manually once during setup. The scheduled trigger then prepares future months; requests arriving before the trigger runs can still encounter the missing-tab issue described above.
+Run `createNewSheet` manually once during setup to verify the template can be copied. The scheduled trigger then prepares future months; requests arriving before the trigger runs create the missing tab automatically.
 
-`updateSheetNamesRow` builds a `Total YYYY` summary and can be run manually or scheduled with a daily time-driven trigger. **Review it before enabling a recurring trigger:** the current implementation starts at the third tab and deletes tabs whose names contain neither the current year nor `Total`. Archive older monthly data before using it if you want to retain those tabs.
+`updateSheetNamesRow` rebuilds a `Total YYYY` tab with one block per month of the current year, in calendar order, including the **Fixed** and **Variable** rows for months in the current layout. It only reads monthly tabs and never deletes or changes them, so you can safely run it manually or schedule it with a daily time-driven trigger.
 
 ### 6. Add the optional widget
 
 1. Install Scriptable and create a new script.
 2. Paste in [scriptable.js](./scriptable.js).
-3. Replace the existing `url` value at the top with **your own** deployment URL:
+3. Replace the existing `url` value at the top with **your own** deployment URL. If you set `API_TOKEN`, add it as `?Token=`:
 
    ```javascript
-   const url = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec"
+   const url = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec?Token=YOUR_TOKEN"
    ```
 
-4. Run the script once to check that it can load your data.
+4. Run the script once in Scriptable: it shows a preview of the widget.
 5. Add a **medium Scriptable widget** to your home screen and select that script in the widget's settings.
 
-The widget reads the current month's E–F summary through `doGet`, displays categories in two columns, and shows the final summary row as `Total`. It uses a fixed dollar label and does not convert currencies.
+The widget shows:
+
+- **Header**: the month, days left in it, and when the data was last updated (`offline` in orange when it's showing saved data).
+- **Categories**: largest first, in two columns, with $0 categories hidden. Up to eight fit; any extra categories are shown as `+N more`. A category that is over its budget is shown in red.
+- **Footer**: up to four of **Total**, **Left** (budget remaining, when budgets are set), **Per day** (variable spending divided by days so far), **Last month** and **Fixed**.
+
+It refreshes about every 30 minutes (`REFRESH_MINUTES`). If a refresh fails, it keeps showing the last data it loaded. It uses a fixed dollar label and does not convert currencies.
+
+To update the widget right after saving an expense, add Scriptable's **Run Script** action after **Get Contents of URL**, select your widget script, and set its **Parameter** to the response from **Get Contents of URL**. The script reads it through [`args.shortcutParameter`](https://docs.scriptable.app/args/#shortcutparameter) instead of making another request and saves it for the next widget refresh. The response looks like this (shortened):
+
+```json
+{"month":"December 2026","data":[["F&B",120],["Bills",71.7],["Total",302.7]],"budgets":{"F&B":100},"total":302.7,"budget":500,"fixed":290,"variable":12.7,"lastMonthTotal":410.2,"daysLeft":21,"dailyAverage":1.27,"updated":"2026-12-10T06:05:00.000Z"}
+```
+
+`data` is a list of `[category, amount]` pairs with the total as the last row. The widget also accepts the older `{"data": [...]}` format or just the `data` list.
 
 ![Scriptable widget configuration](./Images/scriptable.jpg)
 
@@ -194,19 +233,20 @@ The widget reads the current month's E–F summary through `doGet`, displays cat
 1. Confirm that the current month's spreadsheet tab exists.
 2. Open your `/exec` URL in a browser. It should return JSON with a `data` array of category/amount pairs and a total as the final row.
 3. Feed a sample notification into the shortcut and inspect the three extracted fields.
-4. Submit it once and confirm that exactly one row appears in columns A–C and the category summary updates.
+4. Submit it once and confirm that exactly one row appears in columns A–E (with today's date) and the category summary updates.
 5. Test the Wallet automation with a real transaction, then check the sheet and widget. Remove the sample row when finished.
 
-The sheet is the source of truth for whether a submission was saved: the current `doPost` does not return a structured success response. Check the sheet before retrying a request that reported an error, since a retry can create a duplicate.
+After saving an expense, `doPost` returns the same summary JSON as `doGet`. Check the sheet before retrying a request that reported an error, since the row may already have been saved and a retry can create a duplicate.
 
 ## Updating an existing setup
 
-1. Replace your Apps Script code with the current [Code.gs](./Code.gs), preserving your spreadsheet ID and any intentional time-zone changes.
-2. Select **Deploy → Manage deployments → Edit → Version → New version → Deploy** to update the existing deployment.
-3. If you create a different deployment instead, replace the URL in both the shortcut and Scriptable.
-4. Update **AutomatedTracker** and its Wallet automation together: check the prompt, dictionary values, category list, and any **Run Shortcut** references after renaming or importing. Keep the POST field names `Expense`, `Amount`, and `Category` unchanged.
-5. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL.
-6. Repeat the checks above after updating.
+1. Replace your Apps Script code with the current [Code.gs](./Code.gs), keeping your spreadsheet ID. Set the project time zone in **Project Settings** (the code no longer hard-codes `SGT`).
+2. **Coming from the old layout** (entries in A–D, totals in E–F): run `setupTemplate` once. It backs up `Template` and the current month, then converts them. Rows that were in the old `Template` move to the new `Recurring` tab, and matching rows in the current month are marked `Fixed`. Older months still work in `Total YYYY` without changes. To convert them as well, run `migrateAllMonths`, which backs up each tab first. When you're happy with the result, delete the `(backup)` tabs.
+3. Select **Deploy → Manage deployments → Edit → Version → New version → Deploy** to update the existing deployment.
+4. If you create a different deployment instead, replace the URL in both the shortcut and Scriptable.
+5. Update **AutomatedTracker** and its Wallet automation together: update the prompt's category list to match column I, add the `Token` field if you set `API_TOKEN`, and add the `error` check from step 4. Check any **Run Shortcut** references after renaming or importing. Keep the POST field names `Expense`, `Amount`, and `Category` unchanged. Do the same in **ExpenseTracker**.
+6. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL (and `?Token=`).
+7. Repeat the checks above after updating.
 
 ## Troubleshooting
 
@@ -215,8 +255,10 @@ The sheet is the source of truth for whether a submission was saved: the current
 | Automation does not run or receives empty input | Check the selected Wallet trigger/card and inspect the input on your device. A card-tap trigger does not guarantee access to every Wallet notification. |
 | ChatGPT output cannot be parsed | Check the response before posting; align the prompt's output format with the parser and handle `null` or invalid results. |
 | No expense appears | Verify the `/exec` URL, access settings, POST form fields, spreadsheet ID, and Apps Script execution logs. |
-| A request fails at the start of a month | Run `createNewSheet`, confirm the tab exists, and check the monthly trigger. |
+| A request fails at the start of a month | Confirm the `Template` tab exists and inspect the Apps Script execution logs; both endpoints create missing monthly tabs automatically. |
 | An expense appears twice | Check for overlapping automations or a retried request. The backend does not deduplicate entries. |
-| Category total is wrong | Match the extracted category to the spreadsheet's spelling and check the template formulas. |
-| Widget cannot load data | Open the endpoint and check for a `data` array, numeric totals, and a final total row; confirm Scriptable uses your URL. |
+| Category total is wrong | Check whether expenses landed in **Other** (the response includes a `warning`), and match the ChatGPT prompt to column I. Split rows count only **My Share**. |
+| Response says `Unauthorized` | The `Token` form field or `?Token=` doesn't match the `API_TOKEN` script property. |
+| Response says the sheet uses the old layout | Run `setupTemplate` in Apps Script. |
+| Widget cannot load data | Open the endpoint (with `?Token=` if set) and check for a `data` array; confirm Scriptable uses your URL. The widget shows `offline` and its last saved data while a refresh fails. |
 | Code changes have no effect | Deploy a new version of the existing web app after saving. |
