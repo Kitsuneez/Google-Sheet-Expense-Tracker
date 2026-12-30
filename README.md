@@ -4,7 +4,9 @@ Turn Wallet notifications into expense entries in Google Sheets. An iPhone autom
 
 View your spending in Google Sheets or in an optional Scriptable home screen widget.
 
-![Expense summary in the Scriptable widget](./Images/widget.jpg)
+![The Scriptable widget on track, spending too fast and over budget, plus its large and small sizes](./Images/widget.png)
+
+*This is a drawing with example amounts, so the text looks slightly different on an iPhone.*
 
 ## How it works
 
@@ -38,7 +40,7 @@ The automation passes Wallet notification text to ChatGPT for extraction. Any no
 | [Code.gs](./Code.gs) | Receives expenses, serves summary data, creates monthly tabs, and builds yearly summaries. |
 | [AutomatedTracker.shortcut](./AutomatedTracker.shortcut) | Shortcut for the automated Wallet expense workflow. |
 | [ExpenseTracker.shortcut](./ExpenseTracker.shortcut) | Shortcut for entering expenses manually. |
-| [scriptable.js](./scriptable.js) | Displays the current month's category totals and overall total in a widget. |
+| [scriptable.js](./scriptable.js) | Displays what's left of the month's budget and the spending in each category in a widget. |
 | [Images](./Images/) | Setup screenshots and widget previews. |
 
 ## Setup
@@ -219,16 +221,36 @@ Run `createNewSheet` manually once during setup to verify the template can be co
    const url = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec?Token=YOUR_TOKEN"
    ```
 
-4. Run the script once in Scriptable: it shows a preview of the widget.
-5. Add a **medium Scriptable widget** to your home screen and select that script in the widget's settings.
+4. Optionally, change these settings at the top of the script:
+   - `SHEET_URL`: your Google Sheet link, opened when you tap the widget.
+   - `FIXED_COSTS`: categories that always use their full budget, such as `["Rent"]`, so they don't get a "nearly used up" note.
+   - `PREVIEW`: `"medium"` or `"large"`, the size shown when you run the script.
+5. Run the script once in Scriptable to see a preview.
+6. Add a **medium or large Scriptable widget** to your home screen and select that script in the widget's settings.
 
 The widget shows:
 
-- **Header**: the month, days left in it, and when the data was last updated (`offline` in orange when it's showing saved data).
-- **Categories**: largest first, in two columns, with $0 categories hidden. Up to eight fit; any extra categories are shown as `+N more`. A category that is over its budget, including anything carried over, is shown in red.
-- **Footer**: up to four of **Total**, **Left** (budget remaining including carry-over, when budgets are set), **Per day** (variable spending divided by days so far), **Last month** and **Fixed**.
+- **Coloured block**: the month, days left, the amount left or over, and the total spent. The amount left includes last month's spillover and is rounded to whole dollars.
+- **Categories**: what you spent in each one, largest first, with $0 categories hidden. A category over its budget, including anything carried over, says by how much, such as `$30 over`. Once 90% of a budget is used (`NEARLY_USED`), it says what's left, such as `$5 left`.
 
-It refreshes about every 30 minutes (`REFRESH_MINUTES`). If a refresh fails, it keeps showing the last data it loaded. It uses a fixed dollar label and does not convert currencies.
+The block's colour and wording show how the month is going:
+
+| Colour | Wording | Meaning |
+| --- | --- | --- |
+| Green | `left` | On track. |
+| Amber | `left` and `Going fast` | Day-to-day spending is more than 10 percentage points ahead of the month (`FAST_MARGIN`). Costs marked `Fixed` don't count. It's also amber, with just `left`, when exactly $0 remains. |
+| Red | `over` | Over the total budget. |
+| Grey | `spent` | No budgets are set. |
+
+The sizes differ in how much they show:
+
+- **Medium**: up to nine categories. With more, it lists eight and adds up the rest as `N more`. `Going fast` takes the place of the total spent.
+- **Large**: up to 11 categories, when the data was last updated, and what you've spent of your budget including spillover, such as `$320 of $860`. If a category's overspending from last month is more than its whole budget, a note such as `Dec −$20` says so.
+- **Small**: the coloured block only.
+
+If a category's overspending from last month is more than its whole budget, only this month's spending counts as over.
+
+It refreshes about every 30 minutes (`REFRESH_MINUTES`). If a refresh fails, it keeps showing the last data it loaded, with the time or date it's from. `Offline` means there was no connection, and `Can't update` means the web app replied with an error. It uses a fixed dollar label and does not convert currencies.
 
 To update the widget right after saving an expense, add Scriptable's **Run Script** action after **Get Contents of URL**, select your widget script, and set its **Parameter** to the response from **Get Contents of URL**. The script reads it through [`args.shortcutParameter`](https://docs.scriptable.app/args/#shortcutparameter) instead of making another request and saves it for the next widget refresh. The response looks like this (shortened):
 
@@ -259,7 +281,7 @@ After saving an expense, `doPost` returns the same summary JSON as `doGet`. Chec
 3. Select **Deploy → Manage deployments → Edit → Version → New version → Deploy** to update the existing deployment.
 4. If you create a different deployment instead, replace the URL in both the shortcut and Scriptable.
 5. Update **AutomatedTracker** and its Wallet automation together: update the prompt's category list to match column I, add the `Token` field if you set `API_TOKEN`, and add the `error` check from step 4. Check any **Run Shortcut** references after renaming or importing. Keep the POST field names `Expense`, `Amount`, and `Category` unchanged. Do the same in **ExpenseTracker**.
-6. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL (and `?Token=`).
+6. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL (and `?Token=`) and any settings you changed.
 7. Repeat the checks above after updating.
 
 ## Troubleshooting
@@ -274,5 +296,5 @@ After saving an expense, `doPost` returns the same summary JSON as `doGet`. Chec
 | Category total is wrong | Check whether expenses landed in **Other** (the response includes a `warning`), and match the ChatGPT prompt to column I. Split rows count only **My Share**. |
 | Response says `Unauthorized` | The `Token` form field or `?Token=` doesn't match the `API_TOKEN` script property. |
 | Response says the sheet uses the old layout | Run `setupTemplate` in Apps Script. |
-| Widget cannot load data | Open the endpoint (with `?Token=` if set) and check for a `data` array; confirm Scriptable uses your URL. The widget shows `offline` and its last saved data while a refresh fails. |
+| Widget cannot load data | Open the endpoint (with `?Token=` if set) and check for a `data` array; confirm Scriptable uses your URL. While a refresh fails, the widget shows its last saved data with `Offline` (no connection) or `Can't update` (a problem with the web app), or `Couldn't load expenses` if nothing was saved yet. |
 | Code changes have no effect | Deploy a new version of the existing web app after saving. |
