@@ -1,9 +1,12 @@
 // Your Apps Script web app URL. If you set the API_TOKEN script property,
 // append it: ".../exec?Token=YOUR_TOKEN"
 const url = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec"
+const SHEET_URL = "" // optional: your Google Sheet link, opened when you tap the widget
+const FIXED_COSTS = ["Rent"] // always use their full budget, so they get no "$5 left" warning
 const PREVIEW = "medium" // what running the script in Scriptable shows: "medium" or "large"
 const CACHE_FILE = "expense-tracker-cache.json"
 const REFRESH_MINUTES = 30
+const NEARLY_USED = 0.9 // share of a category budget that brings up "$5 left"
 const FAST_MARGIN = 0.1 // how far spending can run ahead of the month before the warning
 
 // Each colour is light mode first, then dark mode.
@@ -11,14 +14,13 @@ const themed = (light, dark) => Color.dynamic(new Color(light), new Color(dark))
 const GROUND = themed("#FAFAF7", "#121416")
 const TEXT = themed("#17191B", "#F4F5F3")
 const MUTED = themed("#5C6267", "#9BA1A6")
-const SPENT = themed("#2A2E31", "#DDE0DC")
-const TRACK = themed("#D3D6CF", "#3A4045")
+const LINE = themed("#E3E5DF", "#282C30")
 const OVER = themed("#C2341A", "#FF8A6B")
 
-// The coloured block: background, text, and the word after the amount.
+// The coloured block: background, text, the word after the amount, and a warning.
 const STATUS = {
   over: { back: new Color("#B93419"), text: new Color("#FFFFFF"), word: "over" },
-  fast: { back: new Color("#FFC54D"), text: new Color("#241A02"), word: "left, going fast" },
+  fast: { back: new Color("#FFC54D"), text: new Color("#241A02"), word: "left", warning: "Going fast" },
   ok: { back: new Color("#7BDDBE"), text: new Color("#0E1F1A"), word: "left" },
   noBudget: { back: new Color("#C9CED2"), text: new Color("#17191B"), word: "spent" }
 }
@@ -45,12 +47,19 @@ Script.complete()
 
 // Returns { summary, stale, error }. Falls back to the last good summary when offline.
 async function loadSummary(input) {
+  let replied = input != null // false until something answers, so a failure means no connection
   try {
-    const raw = input == null ? await fetchData() : input
+    let raw = input
+    if (!replied) {
+      const text = await fetchText()
+      replied = true
+      raw = parseReply(text)
+    }
     const summary = parseSummary(raw)
     writeCache(raw)
     return { summary, stale: false }
   } catch (error) {
+    error.offline = !replied
     const cached = readCache()
     if (cached) {
       try {
@@ -62,10 +71,18 @@ async function loadSummary(input) {
   }
 }
 
-async function fetchData() {
+async function fetchText() {
   const request = new Request(url)
   request.timeoutInterval = 20
-  return await request.loadJSON()
+  return await request.loadString()
+}
+
+function parseReply(text) {
+  try {
+    return JSON.parse(text)
+  } catch (_) {
+    throw new Error("The web app didn't send expense data. Check its address at the top of the script and that it's still deployed.")
+  }
 }
 
 function cachePath() {
@@ -100,9 +117,7 @@ function parseSummary(input, savedAt) {
     }
   }
   if (input && !Array.isArray(input) && input.error) {
-    const refused = new Error(input.error)
-    refused.fromWebApp = true
-    throw refused
+    throw new Error(`The web app replied: ${input.error}`)
   }
 
   const rows = Array.isArray(input) ? input : input && input.data
@@ -155,7 +170,7 @@ function parseSummary(input, savedAt) {
 function statusOf(s) {
   if (s.left === null) return STATUS.noBudget
   if (s.left < 0) return STATUS.over
-  if (s.left === 0) return { ...STATUS.fast, word: "left" }
+  if (s.left === 0) return { ...STATUS.fast, warning: "" }
   if (s.daysLeft === null || !s.daysInMonth) return STATUS.ok
   const spentShare = (s.total - s.fixed) / (s.budget + s.carried - s.fixed)
   const monthShare = (s.daysInMonth - s.daysLeft) / s.daysInMonth
@@ -181,10 +196,10 @@ function spentText(n) {
   return (n < 0 ? "\u2212" : "") + money(n, Math.abs(n) < 0.995 ? 2 : 0)
 }
 
-// "+$30", "+$1.2k", or "" when it rounds to nothing.
+// "$30 over", "$1.2k over", or "" when it rounds to nothing.
 function overText(n) {
   if (n < 0.5) return ""
-  return n < 999.5 ? "+" + money(n) : "+$" + (n / 1000).toFixed(1).replace(/\.0$/, "") + "k"
+  return (n < 999.5 ? money(n) : "$" + (n / 1000).toFixed(1).replace(/\.0$/, "") + "k") + " over"
 }
 
 // "December 2026" -> "December"
@@ -199,28 +214,33 @@ function previousMonth(s) {
   return index < 0 ? "last month" : months[(index + 11) % 12]
 }
 
-// Days left, or when the numbers are from if they couldn't be refreshed.
-function timeText(s, stale) {
-  if (stale) {
-    const saved = new Date(s.updated)
-    const pad = n => String(n).padStart(2, "0")
-    const today = saved.toDateString() === new Date().toDateString()
-    const date = `${saved.getDate()} ${saved.toDateString().slice(4, 7)}`
-    return "Offline, " + (today ? `${pad(saved.getHours())}:${pad(saved.getMinutes())}` : date)
-  }
-  if (s.daysLeft === null) return ""
-  if (s.daysLeft === 0) return "last day"
-  return `${s.daysLeft} ${s.daysLeft === 1 ? "day" : "days"} left`
+// "14:05" today, or "28 Dec" for another day.
+function timeOf(s) {
+  const time = new Date(s.updated)
+  const pad = n => String(n).padStart(2, "0")
+  if (time.toDateString() === new Date().toDateString()) return `${pad(time.getHours())}:${pad(time.getMinutes())}`
+  return `${time.getDate()} ${time.toDateString().slice(4, 7)}`
 }
 
-// "$320 spent", "of $900", "−$40 from Dec"
-function budgetLines(s) {
-  if (s.budget === null) return []
-  const lines = [`${money(s.total)} spent`, `of ${money(s.budget)}`]
-  if (Math.abs(s.carried) >= 0.5) {
-    lines.push(`${s.carried < 0 ? "\u2212" : "+"}${money(s.carried)} from ${previousMonth(s)}`)
-  }
-  return lines
+// Two short lines: the month and days left, or why the numbers are old.
+function headingLines({ summary: s, stale, error }) {
+  if (stale && !error.offline) return ["Can't update", `since ${timeOf(s)}`]
+  if (stale) return [monthName(s), `Offline, ${timeOf(s)}`]
+  if (s.daysLeft === null) return [monthName(s)]
+  if (s.daysLeft === 0) return [monthName(s), "last day"]
+  return [monthName(s), `${s.daysLeft} ${s.daysLeft === 1 ? "day" : "days"} left`]
+}
+
+// Whole dollars, with cents only below $1.
+function headline(s) {
+  const n = s.left === null ? s.total : s.left
+  return money(n, n !== 0 && Math.abs(n) < 0.995 ? 2 : 0)
+}
+
+// "$320 of $860", where the second amount includes what last month carried over.
+function spentOf(s) {
+  const available = s.total + s.left
+  return available > 0 ? `${money(s.total)} of ${money(available)}` : `${money(s.total)} spent`
 }
 
 
@@ -228,6 +248,7 @@ function createWidget(state, family) {
   const w = new ListWidget()
   w.setPadding(0, 0, 0, 0) // the coloured block runs to the edges
   w.backgroundColor = GROUND
+  if (SHEET_URL) w.url = SHEET_URL
   w.refreshAfterDate = new Date(Date.now() + REFRESH_MINUTES * 60 * 1000)
 
   const screen = Device.screenSize()
@@ -245,10 +266,10 @@ function createWidget(state, family) {
 function addMedium(w, state, size) {
   const s = state.summary
   const fit = size.width >= 360
-    ? { block: 122, side: 16, gap: 12, right: 14, top: 13, hero: 28, font: 13, name: 90, spent: 36, over: 38 }
+    ? { block: 122, side: 15, gap: 13, right: 15, top: 14, hero: 37, font: 14 }
     : size.width >= 338
-      ? { block: 112, side: 15, gap: 11, right: 13, top: 12, hero: 26, font: 12, name: 83, spent: 33, over: 35 }
-      : { block: 108, side: 14, gap: 10, right: 12, top: 11, hero: 25, font: 11, name: 76, spent: 31, over: 33 }
+      ? { block: 114, side: 14, gap: 12, right: 14, top: 13, hero: 34, font: 13 }
+      : { block: 108, side: 13, gap: 11, right: 13, top: 12, hero: 32, font: 12 }
 
   const row = w.addStack()
   const block = row.addStack()
@@ -263,7 +284,7 @@ function addMedium(w, state, size) {
   list.layoutVertically()
   list.addSpacer(fit.top)
   const width = size.width - fit.block - fit.gap - fit.right
-  addCategories(list, s, { ...fit, width, rows: 8, height: (size.medium - fit.top * 2) / 8 })
+  addCategories(list, s, { ...fit, width, rows: 9, height: size.medium - fit.top * 2, tallest: 22 })
   list.addSpacer()
   row.addSpacer()
 }
@@ -279,28 +300,22 @@ function addLarge(w, state, size) {
   block.backgroundColor = s.status.back
   block.addSpacer(14)
   const title = block.addStack()
+  title.centerAlignContent()
   title.addSpacer(side)
-  const heading = [monthName(s), timeText(s, state.stale)].filter(Boolean).join(", ")
+  const heading = headingLines(state).join(state.stale && !state.error.offline ? " " : ", ")
   addText(title, heading, Font.semiboldSystemFont(13), s.status.text)
   title.addSpacer()
+  if (!state.stale) addText(title, `Updated ${timeOf(s)}`, Font.mediumSystemFont(11), s.status.text)
+  title.addSpacer(side)
   block.addSpacer()
   const line = block.addStack()
   line.bottomAlignContent()
   line.addSpacer(side)
-  addAmount(line, s, 34)
+  addAmount(line, s, 38)
   line.addSpacer(6)
-  const word = line.addStack()
-  word.layoutVertically()
-  addText(word, s.status.word, Font.semiboldSystemFont(14), s.status.text)
-  word.addSpacer(4) // lines the word up with the amount
-  line.addSpacer(8)
-  const details = line.addStack()
-  details.layoutVertically()
-  for (const text of budgetLines(s)) {
-    const detail = details.addStack()
-    detail.addSpacer()
-    addText(detail, text, Font.mediumSystemFont(11), s.status.text)
-  }
+  addRaised(line, [s.status.word, s.status.warning], Font.semiboldSystemFont(15), s.status.text)
+  line.addSpacer()
+  if (s.left !== null) addRaised(line, [spentOf(s)], Font.mediumSystemFont(13), s.status.text)
   line.addSpacer(side)
   block.addSpacer(12)
 
@@ -310,9 +325,11 @@ function addLarge(w, state, size) {
   list.layoutVertically()
   list.addSpacer(11)
   addCategories(list, s, {
-    font: 13, name: 100, spent: 40, over: 44, rows: 11,
+    font: 15, rows: 11,
     width: size.width - side * 2,
-    height: (size.large - blockHeight - 22) / 11
+    height: size.large - blockHeight - 22,
+    tallest: 36,
+    roomy: true
   })
   list.addSpacer()
   body.addSpacer()
@@ -323,7 +340,7 @@ function addSmall(w, state) {
   w.backgroundColor = state.summary.status.back
   const row = w.addStack()
   row.addSpacer(16)
-  addStatus(row, state, { top: 14, hero: 30 })
+  addStatus(row, state, { top: 15, hero: 42 })
   row.addSpacer()
 }
 
@@ -333,29 +350,33 @@ function addStatus(parent, state, fit) {
   const column = parent.addStack()
   column.layoutVertically()
   column.addSpacer(fit.top)
-  addText(column, monthName(s), Font.semiboldSystemFont(12), color)
-  const time = timeText(s, state.stale)
-  if (time) addText(column, time, Font.mediumSystemFont(11), color)
+  const [first, second] = headingLines(state)
+  addText(column, first, Font.semiboldSystemFont(13), color)
+  if (second) addText(column, second, Font.mediumSystemFont(12), color)
+  const { word, warning } = s.status
   column.addSpacer()
   addAmount(column, s, fit.hero)
-  const word = s.status.word
-  addText(column, word, Font.semiboldSystemFont(word.length > 5 ? 11.5 : 14), color)
+  addText(column, word, Font.semiboldSystemFont(15), color)
   column.addSpacer()
-  for (const text of budgetLines(s)) addText(column, text, Font.mediumSystemFont(11), color)
+  // The warning takes the place of the total, so the block never gets crowded.
+  if (warning) addText(column, warning, Font.semiboldSystemFont(15), color)
+  else if (s.left !== null) addText(column, `${money(s.total)} spent`, Font.mediumSystemFont(12), color)
   column.addSpacer(fit.top)
 }
 
-// Dollars large, cents small. Longer amounts use a smaller size so they fit.
+// Longer amounts use a smaller size so they fit.
 function addAmount(parent, s, size) {
-  const [dollars, cents] = money(s.left === null ? s.total : s.left, 2).split(".")
-  const font = dollars.length > 6 ? size - 9 : dollars.length > 4 ? size - 5 : size
-  const line = parent.addStack()
-  line.bottomAlignContent()
-  addText(line, dollars, Font.boldSystemFont(font), s.status.text)
-  const small = line.addStack()
-  small.layoutVertically()
-  addText(small, "." + cents, Font.boldSystemFont(Math.round(font * 0.55)), s.status.text)
-  small.addSpacer(Math.round(font * 0.09)) // lines the cents up with the dollars
+  const text = headline(s)
+  const scale = text.length > 6 ? 0.65 : text.length > 4 ? 0.77 : 1
+  addText(parent, text, Font.boldSystemFont(Math.round(size * scale)), s.status.text)
+}
+
+// Small text beside the large amount, lifted so they share a baseline.
+function addRaised(parent, lines, font, color) {
+  const column = parent.addStack()
+  column.layoutVertically()
+  for (const text of lines.filter(Boolean)) addText(column, text, font, color)
+  column.addSpacer(5)
 }
 
 function addCategories(list, s, fit) {
@@ -370,85 +391,76 @@ function addCategories(list, s, fit) {
     rows = rows.slice(0, fit.rows - 1)
       .concat({ name: `${rest.length} more`, spent: sum("spent"), over: sum("over"), limit: null, more: true })
   }
-  // Amounts of $1,000 or more need wider columns, which shortens the bars.
-  const wide = key => rows.some(c => c[key] >= 999.5)
-  const spentWidth = wide("spent") ? Math.round(fit.font * 3.6) : fit.spent
-  const overWidth = wide("over") ? Math.round(fit.font * 3.5) : fit.over
-  const barWidth = fit.width - fit.name - spentWidth - overWidth - 8
+  const lines = fit.roomy && fit.height / rows.length >= 20 ? rows.length - 1 : 0 // faint lines between rows
+  const height = Math.min(fit.tallest, (fit.height - lines) / rows.length)
+  // Smaller text when there are many rows or a row is wide. Widths are estimates
+  // in multiples of the text size; names over 14 letters are cut short instead.
+  const lengthOf = c => Math.min(c.name.length, 14) * 0.53 + (overText(c.over) || leftText(c)).length * 0.56 + spentText(c.spent).length * 0.67
+  const widest = Math.max(...rows.map(lengthOf))
+  const size = Math.min(fit.font, height / 1.2, (fit.width - 22) / widest)
+  const label = Font.mediumSystemFont(size)
+  const amount = Font.semiboldSystemFont(size)
 
-  for (const c of rows) {
+  rows.forEach((c, index) => {
+    if (lines && index > 0) addLine(list, fit.width)
     const line = list.addStack()
-    line.size = new Size(fit.width, fit.height)
+    line.size = new Size(fit.width, height)
     line.centerAlignContent()
     const color = c.more ? MUTED : TEXT
-    addCell(line, c.name, fit.name, Font.mediumSystemFont(fit.font), color, "left")
-    addCell(line, spentText(c.spent), spentWidth, Font.semiboldSystemFont(fit.font), color, "right")
-    addCell(line, overText(c.over), overWidth, Font.semiboldSystemFont(fit.font), OVER, "right")
-    const usedUp = c.limit !== null && c.limit < 0
-    line.addSpacer(usedUp ? 3 : 8)
-    if (usedUp) {
-      // Last month used up this budget, so there's no bar to fill.
-      addCell(line, `${previousMonth(s)} \u2212${money(c.limit).slice(1)}`, barWidth + 5, Font.mediumSystemFont(11), MUTED, "right")
-    } else if (c.limit !== null && barWidth >= 16) {
-      addBar(line, c, barWidth)
-    } else {
-      line.addSpacer()
+    const over = overText(c.over)
+    const status = over || leftText(c)
+    const room = fit.width - 14 - (spentText(c.spent).length * 0.67 + status.length * 0.56) * size
+
+    addText(line, shortName(c.name, room, size), label, color, 1, 0.8)
+    if (status) {
+      line.addSpacer(6)
+      addText(line, status, label, over ? OVER : MUTED)
     }
-  }
+    // Last month used up more than this month's budget. Only the large size has room to say so.
+    if (fit.roomy && c.limit !== null && c.limit < 0) {
+      line.addSpacer(8)
+      addText(line, `${previousMonth(s)} \u2212${money(c.limit)}`, Font.mediumSystemFont(12), MUTED)
+    }
+    line.addSpacer()
+    addText(line, spentText(c.spent), amount, color)
+  })
 }
 
-function addCell(parent, text, width, font, color, align) {
-  const cell = parent.addStack()
-  cell.size = new Size(width, 0)
-  if (align === "right") cell.addSpacer()
-  if (text) addText(cell, text, font, color)
-  if (align === "left") cell.addSpacer()
+// "$5 left" once most of a category's budget is used.
+function leftText(c) {
+  if (c.limit === null || c.limit <= 0 || c.over >= 0.5 || FIXED_COSTS.includes(c.name)) return ""
+  return c.spent >= c.limit * NEARLY_USED ? `${money(Math.max(0, c.limit - c.spent))} left` : ""
 }
 
-// Within budget: filled in proportion to the budget. Over: the whole bar is the
-// spending, split into the part the budget covered and the part beyond it.
-function addBar(parent, c, width) {
-  const height = 5
-  const isOver = c.over >= 0.5
-  const share = isOver ? c.limit / c.spent : c.limit > 0 ? Math.max(0, c.spent) / c.limit : 1
-  const filled = Math.min(isOver ? width - 4 : width, Math.max(isOver ? 0 : 2, Math.round(width * share)))
-  const bar = parent.addStack()
-  bar.size = new Size(width, height)
-  bar.cornerRadius = height / 2
-  if (!isOver) bar.backgroundColor = TRACK
-  addSegment(bar, filled, height, SPENT)
-  if (isOver) {
-    if (filled > 0) bar.addSpacer(1)
-    addSegment(bar, width - filled - (filled > 0 ? 1 : 0), height, OVER)
-  } else {
-    bar.addSpacer()
-  }
+// Cuts a very long name short, so its amount always has room.
+function shortName(name, room, size) {
+  const longest = Math.floor(room / (0.53 * 0.8 * size))
+  return name.length > longest ? name.slice(0, longest - 1).trim() + "\u2026" : name
 }
 
-function addSegment(bar, width, height, color) {
-  if (width <= 0) return
-  const segment = bar.addStack()
-  segment.size = new Size(width, height)
-  segment.backgroundColor = color
-  segment.addSpacer()
+function addLine(list, width) {
+  const line = list.addStack()
+  line.size = new Size(width, 1)
+  line.backgroundColor = LINE
+  line.addSpacer(width)
 }
 
 function addError(w, error) {
   w.setPadding(16, 16, 16, 16)
   addText(w, "Couldn't load expenses", Font.semiboldSystemFont(15), TEXT)
   w.addSpacer(6)
-  const help = error && error.fromWebApp
-    ? `The web app replied: ${error.message}`
+  const help = error && !error.offline
+    ? error.message
     : "Check your internet connection. If that's fine, check the web app address at the top of the script."
   addText(w, help, Font.mediumSystemFont(12), MUTED, 5)
   w.addSpacer()
 }
 
-function addText(parent, text, font, color, lines = 1) {
+function addText(parent, text, font, color, lines = 1, smallest = 0.6) {
   const t = parent.addText(text)
   t.font = font
   t.textColor = color
   t.lineLimit = lines
-  t.minimumScaleFactor = 0.8
+  t.minimumScaleFactor = smallest // shrink long text before cutting it off with "..."
   return t
 }
