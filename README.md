@@ -4,7 +4,9 @@ Turn Wallet notifications into expense entries in Google Sheets. An iPhone autom
 
 View your spending in Google Sheets or in an optional Scriptable home screen widget.
 
-![Expense summary in the Scriptable widget](./Images/widget.jpg)
+![Medium and large Scriptable widgets showing the amount left this month and the spending in each category](./Images/widget.png)
+
+*Medium in dark mode and large in light mode. This is a drawing with example amounts, so the text looks slightly different on an iPhone.*
 
 ## How it works
 
