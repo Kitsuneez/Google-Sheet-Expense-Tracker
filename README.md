@@ -64,11 +64,23 @@ The automation passes Wallet notification text to ChatGPT for extraction. Any no
 | E | **Split**: how many people share the cost. Leave blank if it's just you |
 | F | **My Share**: `Amount Paid ÷ Split` (one formula in F2; don't type in this column) |
 | G | **Type**: `Fixed` for recurring costs, blank for everything else |
-| I–L | **Category · Spent · Budget · Left**, followed by **Total**, **Fixed** and **Variable** rows |
+| I–N | **Category · Spent · Budget · Left · Spillover · Carried over**, followed by **Total**, **Fixed**, **Variable** and **Previous month** rows |
 
 Category totals add up **My Share**, so split bills only count your part. Type a monthly budget for any category in column K of `Template`, and the **Left** column turns red when you overspend. Leave a budget blank to skip it.
 
 The default categories are **F&B, Bills, Shopping, Gift, Transport, Health, Rent, Entertainment, Driving, Education and Other**. You can rename, add or remove categories in column I of `Template`. Keep the ChatGPT prompt's list identical to it: an expense whose category isn't in the sheet is saved as **Other**, and the response includes a `warning`.
+
+#### Spillover
+
+Tick **Spillover** (column M) for a category to bring last month's **Left** into this month. Unspent budget is added and overspending is taken off, so **Left** = Budget + Carried over − Spent. Unticked categories start fresh every month, and nothing is ticked by default. Ticks in `Template` apply to every new month, and you can change them in any month's tab.
+
+**Previous month**, below the summary, is the tab the amounts come from. It's worked out from the dates in column A, so new months link up by themselves. The cell next to it shows:
+
+- `OK`: the tab was found.
+- `No carry-over`: the cell is blank, because no entry has a date yet or you cleared it.
+- `Tab not found`: there's no tab for that month, so nothing is carried over.
+
+To start a month fresh, clear the **Previous month** cell. If a month's entries have no dates, type the month instead, such as `November 2026`.
 
 #### Recurring costs
 
@@ -89,7 +101,7 @@ Put fixed monthly costs (rent, subscriptions, phone plan, transport pass) in the
 6. Save the project, select `setupTemplate`, and run it. Authorize access when prompted.
 7. Select `createNewSheet` and run it. Confirm that a tab named for the current month, such as `September 2026`, appears with your recurring rows.
 
-`setupTemplate` rebuilds `Template` in the layout above, creates the `Recurring` tab, and converts the current month's tab if it already exists. Before converting an existing tab, it saves a copy named `<tab name> (backup)`. It keeps your categories, budgets and entries, so it's safe to run again.
+`setupTemplate` rebuilds `Template` in the layout above, creates the `Recurring` tab, and converts the current month's tab if it already exists. Before converting an existing tab, it saves a copy named `<tab name> (backup)`. It keeps your categories, budgets, spillover choices and entries, so it's safe to run again.
 
 Both `doPost` and `doGet` create the current month's tab from `Template` if it is missing, then continue processing the request.
 
@@ -195,7 +207,7 @@ In Apps Script, open **Triggers → Add Trigger** and configure:
 
 Run `createNewSheet` manually once during setup to verify the template can be copied. The scheduled trigger then prepares future months; requests arriving before the trigger runs create the missing tab automatically.
 
-`updateSheetNamesRow` rebuilds a `Total YYYY` tab with one block per month of the current year, in calendar order, including the **Fixed** and **Variable** rows for months in the current layout. It only reads monthly tabs and never deletes or changes them, so you can safely run it manually or schedule it with a daily time-driven trigger.
+`updateSheetNamesRow` rebuilds a `Total YYYY` tab with one block per month of the current year, in calendar order, including the **Fixed** and **Variable** rows for months in the current layout. The amounts are links to the monthly tabs, so they update as you add expenses; run it again to pick up a new month or category. (Months in the old layout are copied as values.) It only reads monthly tabs and never deletes or changes them, so you can safely run it manually or schedule it with a daily time-driven trigger.
 
 ### 6. Add the optional widget
 
@@ -213,15 +225,15 @@ Run `createNewSheet` manually once during setup to verify the template can be co
 The widget shows:
 
 - **Header**: the month, days left in it, and when the data was last updated (`offline` in orange when it's showing saved data).
-- **Categories**: largest first, in two columns, with $0 categories hidden. Up to eight fit; any extra categories are shown as `+N more`. A category that is over its budget is shown in red.
-- **Footer**: up to four of **Total**, **Left** (budget remaining, when budgets are set), **Per day** (variable spending divided by days so far), **Last month** and **Fixed**.
+- **Categories**: largest first, in two columns, with $0 categories hidden. Up to eight fit; any extra categories are shown as `+N more`. A category that is over its budget, including anything carried over, is shown in red.
+- **Footer**: up to four of **Total**, **Left** (budget remaining including carry-over, when budgets are set), **Per day** (variable spending divided by days so far), **Last month** and **Fixed**.
 
 It refreshes about every 30 minutes (`REFRESH_MINUTES`). If a refresh fails, it keeps showing the last data it loaded. It uses a fixed dollar label and does not convert currencies.
 
 To update the widget right after saving an expense, add Scriptable's **Run Script** action after **Get Contents of URL**, select your widget script, and set its **Parameter** to the response from **Get Contents of URL**. The script reads it through [`args.shortcutParameter`](https://docs.scriptable.app/args/#shortcutparameter) instead of making another request and saves it for the next widget refresh. The response looks like this (shortened):
 
 ```json
-{"month":"December 2026","data":[["F&B",120],["Bills",71.7],["Total",302.7]],"budgets":{"F&B":100},"total":302.7,"budget":500,"fixed":290,"variable":12.7,"lastMonthTotal":410.2,"daysLeft":21,"dailyAverage":1.27,"updated":"2026-12-10T06:05:00.000Z"}
+{"month":"December 2026","data":[["F&B",120],["Bills",71.7],["Total",302.7]],"budgets":{"F&B":100},"carriedOver":{"F&B":-15},"total":302.7,"budget":500,"left":182.3,"fixed":290,"variable":12.7,"lastMonthTotal":410.2,"daysLeft":21,"dailyAverage":1.27,"updated":"2026-12-10T06:05:00.000Z"}
 ```
 
 `data` is a list of `[category, amount]` pairs with the total as the last row. The widget also accepts the older `{"data": [...]}` format or just the `data` list.
@@ -242,6 +254,8 @@ After saving an expense, `doPost` returns the same summary JSON as `doGet`. Chec
 
 1. Replace your Apps Script code with the current [Code.gs](./Code.gs), keeping your spreadsheet ID. Set the project time zone in **Project Settings** (the code no longer hard-codes `SGT`).
 2. **Coming from the old layout** (entries in A–D, totals in E–F): run `setupTemplate` once. It backs up `Template` and the current month, then converts them. Rows that were in the old `Template` move to the new `Recurring` tab, and matching rows in the current month are marked `Fixed`. Older months still work in `Total YYYY` without changes. To convert them as well, run `migrateAllMonths`, which backs up each tab first. When you're happy with the result, delete the `(backup)` tabs.
+
+   **Adding spillover to the current layout**: run `setupTemplate` to add the new columns to `Template` and the current month, then tick the categories you want in both.
 3. Select **Deploy → Manage deployments → Edit → Version → New version → Deploy** to update the existing deployment.
 4. If you create a different deployment instead, replace the URL in both the shortcut and Scriptable.
 5. Update **AutomatedTracker** and its Wallet automation together: update the prompt's category list to match column I, add the `Token` field if you set `API_TOKEN`, and add the `error` check from step 4. Check any **Run Shortcut** references after renaming or importing. Keep the POST field names `Expense`, `Amount`, and `Category` unchanged. Do the same in **ExpenseTracker**.
