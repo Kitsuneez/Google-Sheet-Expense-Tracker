@@ -29,7 +29,7 @@ const DEFAULT_CATEGORIES = [
   "Rent", "Entertainment", "Driving", "Education", OTHER
 ]
 
-// Sheet layout. Entries live in A:G, the category summary in I:L.
+// Sheet layout. Entries live in A:G, the category summary in I:N.
 const COL = {
   date: 1,      // A
   name: 2,      // B
@@ -38,10 +38,11 @@ const COL = {
   split: 5,     // E  Number of people sharing (blank = just you)
   share: 6,     // F  My Share = Amount / Split (formula, never written by the script)
   type: 7,      // G  "Fixed" for recurring rows, blank otherwise
-  summary: 9    // I  Category | Spent | Budget | Left
+  summary: 9    // I  Category | Spent | Budget | Left | Spillover | Carried over
 }
 const ENTRY_HEADERS = ["Date", "Name", "Category", "Amount Paid", "Split", "My Share", "Type"]
-const SUMMARY_HEADERS = ["Category", "Spent", "Budget", "Left"]
+const SUMMARY_HEADERS = ["Category", "Spent", "Budget", "Left", "Spillover", "Carried over"]
+const PREVIOUS_MONTH = "Previous month"
 const FIRST_ROW = 2
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July",
@@ -117,7 +118,11 @@ function buildPayload(sheet, warning) {
   // Daily average ignores fixed costs when the sheet tracks them.
   const dayToDaySpend = summary.variable != null ? summary.variable : summary.total
   const budgets = {}
-  summary.categories.forEach(c => { if (c.budget != null) budgets[c.name] = c.budget })
+  const carriedOver = {}
+  summary.categories.forEach(c => {
+    if (c.budget != null) budgets[c.name] = c.budget
+    if (c.carried) carriedOver[c.name] = round2(c.carried)
+  })
 
   const payload = {
     month: sheet.getName(),
@@ -126,6 +131,9 @@ function buildPayload(sheet, warning) {
     budgets: budgets,
     total: summary.total,
     budget: summary.budget,
+    // Unspent (or overspent, negative) budget brought in from last month.
+    carriedOver: carriedOver,
+    left: summary.budget == null ? null : round2(summary.budget + summary.carried - summary.total),
     fixed: summary.fixed,
     variable: summary.variable,
     lastMonthTotal: lastMonthTotal,
@@ -236,12 +244,15 @@ function readCategories(sheet) {
   return readSummary(sheet).categories.map(c => c.name)
 }
 
-// Returns { categories: [{name, spent, budget}], total, budget, fixed, variable }.
-// Understands both the current layout (I:L) and the old one (E:F, total in the last row).
+// Returns { categories: [{name, spent, budget, spillover, carried, row}], total,
+// budget, carried, fixed, variable, rows: {total, fixed, variable} }.
+// Understands the current layout (I:N, or I:L from before spillover) and the old
+// one (E:F, total in the last row). Row numbers are only set for the current layout.
 function readSummary(sheet) {
   const lastRow = Math.max(sheet.getLastRow(), 1)
   if (isNewLayout(sheet)) {
-    const values = sheet.getRange(1, COL.summary, lastRow, SUMMARY_HEADERS.length).getValues()
+    const width = Math.min(SUMMARY_HEADERS.length, sheet.getMaxColumns() - COL.summary + 1)
+    const values = sheet.getRange(1, COL.summary, lastRow, width).getValues()
     return parseSummaryRows(values)
   }
   const values = sheet.getRange(1, 5, lastRow, 2).getValues()
@@ -249,23 +260,29 @@ function readSummary(sheet) {
 }
 
 function parseSummaryRows(values) {
-  const result = { categories: [], total: 0, budget: null, fixed: null, variable: null }
+  const result = { categories: [], total: 0, budget: null, carried: 0, fixed: null, variable: null, rows: {} }
+  const hasSpillover = values[0][4] === SUMMARY_HEADERS[4]
   for (let i = 1; i < values.length; i++) {
     const label = String(values[i][0]).trim()
     if (!label) break
     const spent = toNumber(values[i][1]) || 0
     const budget = toNumber(values[i][2])
-    if (label === "Total") { result.total = spent; result.budget = budget }
-    else if (label === FIXED) result.fixed = spent
-    else if (label === "Variable") result.variable = spent
-    else result.categories.push({ name: label, spent: spent, budget: budget })
+    const carried = hasSpillover ? toNumber(values[i][5]) || 0 : 0
+    const row = i + 1
+    if (label === "Total") { result.total = spent; result.budget = budget; result.carried = carried; result.rows.total = row }
+    else if (label === FIXED) { result.fixed = spent; result.rows.fixed = row }
+    else if (label === "Variable") { result.variable = spent; result.rows.variable = row }
+    else result.categories.push({
+      name: label, spent: spent, budget: budget,
+      spillover: hasSpillover && values[i][4] === true, carried: carried, row: row
+    })
   }
   return result
 }
 
 function parseOldSummaryRows(values) {
   const rows = values.slice(0, lastFilledIndex(values))
-  const result = { categories: [], total: 0, budget: null, fixed: null, variable: null }
+  const result = { categories: [], total: 0, budget: null, carried: 0, fixed: null, variable: null, rows: {} }
   if (rows.length === 0) return result
   const totalRow = rows.pop()
   result.total = toNumber(totalRow[1]) || 0
@@ -274,6 +291,16 @@ function parseOldSummaryRows(values) {
     if (label) result.categories.push({ name: label, spent: toNumber(r[1]) || 0, budget: null })
   })
   return result
+}
+
+// What is in the "Previous month" cell: null if a formula works it out (or the tab
+// doesn't have the row yet), otherwise what was typed ("" = start fresh).
+function readPreviousMonth(sheet) {
+  const labels = sheet.getRange(1, COL.summary, Math.max(sheet.getLastRow(), 1), 1).getValues()
+  const index = labels.findIndex(r => r[0] === PREVIOUS_MONTH)
+  if (index === -1) return null
+  const cell = sheet.getRange(index + 1, COL.summary + 1)
+  return cell.getFormula() ? null : cell.getValue()
 }
 
 
@@ -331,7 +358,7 @@ function round2(n) {
 
 // Builds the Template tab in the current layout, creates the Recurring tab and
 // migrates this month's tab. Old-layout tabs are backed up first as "<name> (backup)".
-// Safe to re-run: it keeps your categories, budgets, recurring rows and entries.
+// Safe to re-run: it keeps your categories, budgets, spillover choices, recurring rows and entries.
 function setupTemplate() {
   let template = SHEET.getSheetByName(TEMPLATE_NAME)
   if (!template) template = SHEET.insertSheet(TEMPLATE_NAME)
@@ -383,7 +410,10 @@ function readEntries(sheet) {
     }
     entries = entries.filter(r => String(r.name).trim() !== "" || r.amount !== "")
   }
-  return { newLayout: newLayout, summary: summary, entries: entries }
+  return {
+    newLayout: newLayout, summary: summary, entries: entries,
+    previousMonth: newLayout ? readPreviousMonth(sheet) : null
+  }
 }
 
 function rebuildSheet(sheet, options) {
@@ -399,13 +429,14 @@ function rebuildSheet(sheet, options) {
     DEFAULT_CATEGORIES.forEach(c => { if (categories.indexOf(c) === -1) categories.push(c) })
   }
   const budgets = {}
-  old.summary.categories.forEach(c => { budgets[c.name] = c.budget })
+  const spillover = {}
+  old.summary.categories.forEach(c => { budgets[c.name] = c.budget; spillover[c.name] = c.spillover })
 
   sheet.getDataRange().breakApart()
   sheet.clear()
   sheet.clearConditionalFormatRules()
   sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).clearDataValidations()
-  writeLayout(sheet, categories, budgets)
+  writeLayout(sheet, categories, budgets, spillover, old.previousMonth)
 
   if (options.keepEntries && old.entries.length > 0) {
     const fixedNames = readRecurring().map(r => r.name + "|" + r.category)
@@ -418,15 +449,21 @@ function rebuildSheet(sheet, options) {
   }
 }
 
-function writeLayout(sheet, categories, budgets) {
+function writeLayout(sheet, categories, budgets, spillover, previousMonth) {
   const n = categories.length
   const firstCat = FIRST_ROW
   const lastCat = FIRST_ROW + n - 1
   const totalRow = lastCat + 1
-  ensureRows(sheet, totalRow + 2)
+  const previousRow = totalRow + 4 // after Total, Fixed, Variable and a blank row
+  ensureRows(sheet, previousRow)
+  const lastCol = COL.summary + SUMMARY_HEADERS.length - 1
+  const maxCols = sheet.getMaxColumns()
+  if (lastCol > maxCols) sheet.insertColumnsAfter(maxCols, lastCol - maxCols)
   const header = (range) => range.setFontWeight("bold").setBackground("#545454").setFontColor("white")
   const col = (c) => String.fromCharCode(64 + c) // 1 → "A"
   const S = col(COL.summary), SP = col(COL.summary + 1), B = col(COL.summary + 2)
+  const L = col(COL.summary + 3), SO = col(COL.summary + 4), CO = col(COL.summary + 5)
+  const DATE = col(COL.date)
   const CAT = col(COL.category), SHARE = col(COL.share), AMT = col(COL.amount), SPL = col(COL.split), TYPE = col(COL.type)
 
   // Entries
@@ -444,7 +481,12 @@ function writeLayout(sheet, categories, budgets) {
   sheet.getRange(`${TYPE}${FIRST_ROW}:${TYPE}`).setDataValidation(SpreadsheetApp.newDataValidation()
     .requireValueInList([FIXED], true).setAllowInvalid(false).build())
 
-  // Summary: Category | Spent | Budget | Left
+  // A typed "November 2026" is stored as a date, so turn it back into the tab's name.
+  const tabRef = (cell, range) =>
+    `INDIRECT("'"&IF(ISNUMBER(${cell}),TEXT(${cell},"mmmm yyyy"),${cell})&"'!${range}")`
+  const PREV = `$${SP}$${previousRow}`
+
+  // Summary: Category | Spent | Budget | Left | Spillover | Carried over
   header(sheet.getRange(1, COL.summary, 1, SUMMARY_HEADERS.length).setValues([SUMMARY_HEADERS]))
   const rows = categories.map((c, i) => {
     const r = firstCat + i
@@ -452,19 +494,46 @@ function writeLayout(sheet, categories, budgets) {
     return [c,
       `=SUMIF($${CAT}$${FIRST_ROW}:$${CAT},${S}${r},$${SHARE}$${FIRST_ROW}:$${SHARE})`,
       budget,
-      `=IF(${B}${r}="","",${B}${r}-${SP}${r})`]
+      `=IF(${B}${r}="","",${B}${r}+${CO}${r}-${SP}${r})`]
   })
   sheet.getRange(firstCat, COL.summary, n, 4).setValues(rows)
+
+  // Ticked categories bring in last month's Left, whether it's unspent or overspent.
+  // insertCheckboxes() resets the cells to unticked, so set the ticks after it.
+  const ticks = sheet.getRange(firstCat, COL.summary + 4, n, 1)
+  ticks.insertCheckboxes()
+  ticks.setValues(categories.map(c => [spillover[c] === true])).setHorizontalAlignment("center")
+  sheet.getRange(firstCat, COL.summary + 5, n, 1).setValues(categories.map((c, i) => {
+    const r = firstCat + i
+    return [`=IF(AND(${SO}${r},${PREV}<>""),IFERROR(N(VLOOKUP(${S}${r},${tabRef(PREV, `${S}:${L}`)},4,FALSE)),0),0)`]
+  }))
   sheet.getRange(totalRow, COL.summary, 3, 4).setValues([
     ["Total", `=SUM(${SHARE}${FIRST_ROW}:${SHARE})`,
       `=IF(COUNT(${B}${firstCat}:${B}${lastCat})=0,"",SUM(${B}${firstCat}:${B}${lastCat}))`,
-      `=IF(${B}${totalRow}="","",${B}${totalRow}-${SP}${totalRow})`],
+      `=IF(${B}${totalRow}="","",${B}${totalRow}+${CO}${totalRow}-${SP}${totalRow})`],
     [FIXED, `=SUMIF(${TYPE}${FIRST_ROW}:${TYPE},"${FIXED}",${SHARE}${FIRST_ROW}:${SHARE})`, "", ""],
     ["Variable", `=${SP}${totalRow}-${SP}${totalRow + 1}`, "", ""]
   ])
+  sheet.getRange(totalRow, COL.summary + 5).setFormula(`=SUM(${CO}${firstCat}:${CO}${lastCat})`)
   sheet.getRange(FIRST_ROW, COL.summary + 1, n + 3, 3).setNumberFormat(MONEY_FORMAT)
-  sheet.getRange(totalRow, COL.summary, 1, 4).setFontWeight("bold").setBackground("#72F3FF")
+  sheet.getRange(FIRST_ROW, COL.summary + 5, n + 1, 1).setNumberFormat(MONEY_FORMAT)
+  sheet.getRange(totalRow, COL.summary, 1, SUMMARY_HEADERS.length).setFontWeight("bold").setBackground("#72F3FF")
   sheet.getRange(totalRow + 1, COL.summary, 2, 4).setFontStyle("italic").setFontColor("#666666")
+
+  // Previous month: worked out from the entry dates (the median, so one stray date
+  // doesn't matter) unless it was typed in or cleared by hand.
+  const previous = sheet.getRange(previousRow, COL.summary + 1)
+  sheet.getRange(previousRow, COL.summary).setValue(PREVIOUS_MONTH)
+  previous.setNumberFormat("mmmm yyyy")
+  if (previousMonth === null) {
+    const dates = `${DATE}${FIRST_ROW}:${DATE}`
+    previous.setFormula(`=IF(COUNT(${dates})=0,"",TEXT(EDATE(MEDIAN(${dates}),-1),"mmmm yyyy"))`)
+  } else {
+    previous.setValue(previousMonth)
+  }
+  const cell = `${SP}${previousRow}`
+  sheet.getRange(previousRow, COL.summary + 2).setFormula(
+    `=IF(${cell}="","No carry-over",IF(ISERROR(${tabRef(cell, `${S}1`)}),"Tab not found","OK"))`)
 
   // Highlight categories over budget.
   const left = sheet.getRange(firstCat, COL.summary + 3, n + 1, 1)
@@ -487,7 +556,8 @@ function parseMonthName(name) {
 }
 
 // Rebuilds the "Total YYYY" tab from this year's monthly tabs. It only reads
-// the monthly tabs; it never deletes or changes them.
+// the monthly tabs; it never deletes or changes them. Amounts are links to the
+// monthly tabs, so they stay current; run it again when a month or category is added.
 function updateSheetNamesRow() {
   const year = Number(Utilities.formatDate(new Date(), TIME_ZONE, "yyyy"))
   const totalName = "Total " + year
@@ -500,14 +570,20 @@ function updateSheetNamesRow() {
     .filter(m => m.date && m.date.year === year)
     .sort((a, b) => a.date.month - b.date.month)
 
+  const spentColumn = String.fromCharCode(64 + COL.summary + 1)
   let col = 1   // cursor column
   let row = 1   // cursor row
   let tallest = 0
   months.forEach(m => {
     const summary = readSummary(m.sheet)
-    const values = summary.categories.map(c => [c.name, c.spent])
-    values.push(["Overall", summary.total])
-    if (summary.fixed != null) values.push([FIXED, summary.fixed], ["Variable", summary.variable])
+    // Old-layout tabs have no row numbers, so their amounts are written as values.
+    const spent = (row, value) => row ? `='${m.sheet.getName()}'!${spentColumn}${row}` : value
+    const values = summary.categories.map(c => [c.name, spent(c.row, c.spent)])
+    values.push(["Overall", spent(summary.rows.total, summary.total)])
+    if (summary.fixed != null) {
+      values.push([FIXED, spent(summary.rows.fixed, summary.fixed)],
+        ["Variable", spent(summary.rows.variable, summary.variable)])
+    }
 
     sheet.getRange(row, col, 1, 2).mergeAcross().setHorizontalAlignment("center")
       .setValue(m.sheet.getName()).setFontWeight("bold").setBackground("#545454").setFontColor("white")

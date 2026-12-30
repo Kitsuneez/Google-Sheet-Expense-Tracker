@@ -113,12 +113,14 @@ function parseSummary(input, savedAt) {
 
   const meta = Array.isArray(input) ? {} : input
   const budgets = meta.budgets || {}
+  const carriedOver = meta.carriedOver || {}
   const total = pairs.pop()[1]
   return {
     month: meta.month || null,
-    categories: pairs.map(([name, spent]) => ({ name, spent, budget: toNumber(budgets[name]) })),
+    categories: pairs.map(([name, spent]) => ({ name, spent, budget: toNumber(budgets[name]), carried: toNumber(carriedOver[name]) || 0 })),
     total,
     budget: toNumber(meta.budget),
+    left: toNumber(meta.left),
     fixed: toNumber(meta.fixed),
     lastMonthTotal: toNumber(meta.lastMonthTotal),
     daysLeft: toNumber(meta.daysLeft),
@@ -171,7 +173,7 @@ function createWidget(state) {
   let cells = s.categories
     .filter(c => c.spent !== 0)
     .sort((a, b) => b.spent - a.spent)
-    .map(c => ({ text: pad(c.name, money(c.spent)), over: c.budget != null && c.spent > c.budget }))
+    .map(c => ({ text: pad(c.name, money(c.spent)), over: c.budget != null && c.spent > c.budget + c.carried }))
   if (cells.length > MAX_CATEGORIES) {
     const hidden = cells.length - (MAX_CATEGORIES - 1)
     cells = cells.slice(0, MAX_CATEGORIES - 1).concat([{ text: `+${hidden} more`, over: false }])
@@ -182,7 +184,10 @@ function createWidget(state) {
 
   // Footer: up to four figures, most useful first.
   const footer = [{ text: pad("Total", money(s.total)), over: false }]
-  if (s.budget != null) footer.push({ text: pad("Left", money(s.budget - s.total)), over: s.total > s.budget })
+  if (s.budget != null) {
+    const left = s.left != null ? s.left : s.budget - s.total // older backends don't send "left"
+    footer.push({ text: pad("Left", money(left)), over: left < 0 })
+  }
   if (s.dailyAverage != null) footer.push({ text: pad("Per day", money(s.dailyAverage)), over: false })
   if (s.lastMonthTotal != null) footer.push({ text: pad("Last month", money(s.lastMonthTotal)), over: false })
   if (s.fixed != null) footer.push({ text: pad("Fixed", money(s.fixed)), over: false })
