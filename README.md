@@ -223,6 +223,7 @@ Run `createNewSheet` manually once during setup to verify the template can be co
 
 4. Optionally, change these settings at the top of the script:
    - `SHEET_URL`: your Google Sheet link, opened when you tap the widget.
+   - `UPDATE_URL`: where to get new versions, so the script [updates itself](#automatic-widget-updates).
    - `FIXED_COSTS`: categories that always use their full budget, such as `["Rent"]`, so they don't get a "nearly used up" note.
    - `PREVIEW`: `"medium"` or `"large"`, the size shown when you run the script.
 5. Run the script once in Scriptable to see a preview.
@@ -262,6 +263,22 @@ To update the widget right after saving an expense, add Scriptable's **Run Scrip
 
 ![Scriptable widget configuration](./Images/scriptable.jpg)
 
+#### Automatic widget updates
+
+Set `UPDATE_URL` to the raw address of `scriptable.js`, preferably in your own fork so you decide what gets installed:
+
+```javascript
+const UPDATE_URL = "https://raw.githubusercontent.com/YOUR_USERNAME/Google-Sheet-Expense-Tracker/main/scriptable.js"
+```
+
+The widget then looks for a new version every 30 days (`UPDATE_DAYS`), or whenever you run the script in Scriptable. It installs the new version for the next refresh.
+
+- **Kept**: `url`, `SHEET_URL`, `UPDATE_URL`, `FIXED_COSTS`, `PREVIEW` and the script's icon. Any other changes you've made to the script are replaced.
+- **Backup**: the previous version is saved in Scriptable with `(backup)` after its name.
+- **If something goes wrong**: a failed download or a version with a code error isn't installed, and the widget keeps working. After a failed update, or while the widget can't load your expenses, it looks again every hour (`RETRY_HOURS`) until it works. If a new version stops before it can do that, run the `(backup)` script instead, or paste in a working version.
+
+Only use an address you trust, because the script runs whatever code is there.
+
 ## Check the complete flow
 
 1. Confirm that the current month's spreadsheet tab exists.
@@ -281,7 +298,7 @@ After saving an expense, `doPost` returns the same summary JSON as `doGet`. Chec
 3. Select **Deploy → Manage deployments → Edit → Version → New version → Deploy** to update the existing deployment.
 4. If you create a different deployment instead, replace the URL in both the shortcut and Scriptable.
 5. Update **AutomatedTracker** and its Wallet automation together: update the prompt's category list to match column I, add the `Token` field if you set `API_TOKEN`, and add the `error` check from step 4. Check any **Run Shortcut** references after renaming or importing. Keep the POST field names `Expense`, `Amount`, and `Category` unchanged. Do the same in **ExpenseTracker**.
-6. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL (and `?Token=`) and any settings you changed.
+6. Replace the widget script with the current [scriptable.js](./scriptable.js), then restore your own deployment URL (and `?Token=`) and any settings you changed. Skip this step if you use [automatic widget updates](#automatic-widget-updates).
 7. Repeat the checks above after updating.
 
 ## Troubleshooting
