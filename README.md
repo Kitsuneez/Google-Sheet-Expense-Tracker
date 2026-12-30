@@ -271,11 +271,11 @@ Set `UPDATE_URL` to the raw address of `scriptable.js`, preferably in your own f
 const UPDATE_URL = "https://raw.githubusercontent.com/YOUR_USERNAME/Google-Sheet-Expense-Tracker/main/scriptable.js"
 ```
 
-The widget then looks for a new version about every six hours (`UPDATE_HOURS`), or whenever you run the script in Scriptable. It installs the new version for the next refresh.
+The widget then looks for a new version every 30 days (`UPDATE_DAYS`), or whenever you run the script in Scriptable. It installs the new version for the next refresh.
 
 - **Kept**: `url`, `SHEET_URL`, `UPDATE_URL`, `FIXED_COSTS`, `PREVIEW` and the script's icon. Any other changes you've made to the script are replaced.
 - **Backup**: the previous version is saved in Scriptable with `(backup)` after its name.
-- **If something goes wrong**: a failed download or a version with a code error isn't installed, and the widget keeps working.
+- **If something goes wrong**: a failed download or a version with a code error isn't installed, and the widget keeps working. After a failed update, or while the widget can't load your expenses, it looks again every hour (`RETRY_HOURS`) until it works. If a new version stops before it can do that, run the `(backup)` script instead, or paste in a working version.
 
 Only use an address you trust, because the script runs whatever code is there.
 

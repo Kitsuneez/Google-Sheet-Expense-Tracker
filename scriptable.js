@@ -7,7 +7,8 @@ const FIXED_COSTS = ["Rent"] // always use their full budget, so they get no "$5
 const PREVIEW = "medium" // what running the script in Scriptable shows: "medium" or "large"
 const CACHE_FILE = "expense-tracker-cache.json"
 const REFRESH_MINUTES = 30
-const UPDATE_HOURS = 6 // how often to look for a new version
+const UPDATE_DAYS = 30 // how often to look for a new version
+const RETRY_HOURS = 1 // how often to look after a failed update, or while the widget isn't working
 const SETTINGS = ["url", "SHEET_URL", "UPDATE_URL", "FIXED_COSTS", "PREVIEW"] // yours are kept in an update
 const NEARLY_USED = 0.9 // share of a category budget that brings up "$5 left"
 const FAST_MARGIN = 0.1 // how far spending can run ahead of the month before the warning
@@ -38,9 +39,9 @@ const WIDGET_SIZES = [
 ]
 
 // In Shortcuts, pass the Apps Script response as the Run Script parameter.
-const { widget, offline, failed } = await buildWidget()
+const { widget, working } = await buildWidget()
 Script.setWidget(widget)
-if (UPDATE_URL && !offline) await updateScript(failed || config.runsInApp)
+if (UPDATE_URL) await updateScript(working)
 if (config.runsInApp) {
   if (PREVIEW === "large") await widget.presentLarge()
   else await widget.presentMedium()
@@ -52,39 +53,43 @@ async function buildWidget() {
   try {
     const state = await loadSummary(args.shortcutParameter)
     const widget = createWidget(state, config.widgetFamily || PREVIEW)
-    return { widget, offline: state.stale && state.error.offline }
+    return { widget, working: !state.stale }
   } catch (error) {
     const widget = new ListWidget()
     widget.addText(`Widget error: ${error.message}`)
-    return { widget, failed: true } // still looks for an update, which may fix it
+    return { widget, working: false } // still looks for an update, which may fix it
   }
 }
 
 // Replaces this script with the version at UPDATE_URL, keeping your settings.
 // The next run uses it. The old version is saved beside it as a backup.
-async function updateScript(now) {
+async function updateScript(working) {
   try {
     const path = module.filename
     if (path.endsWith("(backup).js")) return
     const local = FileManager.local()
-    const checkedPath = local.joinPath(local.cacheDirectory(), "expense-tracker-update.txt")
-    const checked = local.fileExists(checkedPath) ? Number(local.readString(checkedPath)) : 0
-    if (!now && Date.now() - checked < UPDATE_HOURS * 60 * 60 * 1000) return
+    const notePath = local.joinPath(local.cacheDirectory(), "expense-tracker-update.txt")
+    const note = result => local.writeString(notePath, `${Date.now()} ${result}`)
+    const [checked, result] = local.fileExists(notePath) ? local.readString(notePath).split(" ") : []
+    const hours = working && result === "ok" ? UPDATE_DAYS * 24 : RETRY_HOURS
+    if (!config.runsInApp && Date.now() - (Number(checked) || 0) < hours * 60 * 60 * 1000) return
+    note("failed") // until the update finishes
 
     const request = new Request(UPDATE_URL)
     request.timeoutInterval = 8
     const latest = await request.loadString()
     if (request.response.statusCode !== 200) throw new Error(`the download failed with status ${request.response.statusCode}.`)
-    local.writeString(checkedPath, String(Date.now()))
 
     const files = local.isFileStoredIniCloud(path) ? FileManager.iCloud() : local
     const current = files.readString(path)
     const updated = withSettings(latest.replace(/\r\n/g, "\n"), current)
-    if (updated.trim() === current.trim()) return
-    checkCode(updated)
-    files.writeString(path.replace(/\.js$/, " (backup).js"), current)
-    files.writeString(path, updated)
-    console.log("Updated to the latest version. Run the script again to see it.")
+    if (updated.trim() !== current.trim()) {
+      checkCode(updated)
+      files.writeString(path.replace(/\.js$/, " (backup).js"), current)
+      files.writeString(path, updated)
+      console.log("Updated to the latest version. Run the script again to see it.")
+    }
+    note("ok")
   } catch (error) {
     console.warn(`Couldn't update the widget: ${error.message}`)
   }
