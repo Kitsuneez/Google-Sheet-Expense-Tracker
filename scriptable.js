@@ -2,10 +2,13 @@
 // append it: ".../exec?Token=YOUR_TOKEN"
 const url = "https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec"
 const SHEET_URL = "" // optional: your Google Sheet link, opened when you tap the widget
+const UPDATE_URL = "" // optional: where to get new versions of this script, so it updates itself
 const FIXED_COSTS = ["Rent"] // always use their full budget, so they get no "$5 left" warning
 const PREVIEW = "medium" // what running the script in Scriptable shows: "medium" or "large"
 const CACHE_FILE = "expense-tracker-cache.json"
 const REFRESH_MINUTES = 30
+const UPDATE_HOURS = 6 // how often to look for a new version
+const SETTINGS = ["url", "SHEET_URL", "UPDATE_URL", "FIXED_COSTS", "PREVIEW"] // yours are kept in an update
 const NEARLY_USED = 0.9 // share of a category budget that brings up "$5 left"
 const FAST_MARGIN = 0.1 // how far spending can run ahead of the month before the warning
 
@@ -35,15 +38,79 @@ const WIDGET_SIZES = [
 ]
 
 // In Shortcuts, pass the Apps Script response as the Run Script parameter.
-const state = await loadSummary(args.shortcutParameter)
-const widget = createWidget(state, config.widgetFamily || PREVIEW)
+const { widget, offline, failed } = await buildWidget()
 Script.setWidget(widget)
+if (UPDATE_URL && !offline) await updateScript(failed || config.runsInApp)
 if (config.runsInApp) {
   if (PREVIEW === "large") await widget.presentLarge()
   else await widget.presentMedium()
 }
 Script.complete()
 
+
+async function buildWidget() {
+  try {
+    const state = await loadSummary(args.shortcutParameter)
+    const widget = createWidget(state, config.widgetFamily || PREVIEW)
+    return { widget, offline: state.stale && state.error.offline }
+  } catch (error) {
+    const widget = new ListWidget()
+    widget.addText(`Widget error: ${error.message}`)
+    return { widget, failed: true } // still looks for an update, which may fix it
+  }
+}
+
+// Replaces this script with the version at UPDATE_URL, keeping your settings.
+// The next run uses it. The old version is saved beside it as a backup.
+async function updateScript(now) {
+  try {
+    const path = module.filename
+    if (path.endsWith("(backup).js")) return
+    const local = FileManager.local()
+    const checkedPath = local.joinPath(local.cacheDirectory(), "expense-tracker-update.txt")
+    const checked = local.fileExists(checkedPath) ? Number(local.readString(checkedPath)) : 0
+    if (!now && Date.now() - checked < UPDATE_HOURS * 60 * 60 * 1000) return
+
+    const request = new Request(UPDATE_URL)
+    request.timeoutInterval = 8
+    const latest = await request.loadString()
+    if (request.response.statusCode !== 200) throw new Error(`the download failed with status ${request.response.statusCode}.`)
+    local.writeString(checkedPath, String(Date.now()))
+
+    const files = local.isFileStoredIniCloud(path) ? FileManager.iCloud() : local
+    const current = files.readString(path)
+    const updated = withSettings(latest.replace(/\r\n/g, "\n"), current)
+    if (updated.trim() === current.trim()) return
+    checkCode(updated)
+    files.writeString(path.replace(/\.js$/, " (backup).js"), current)
+    files.writeString(path, updated)
+    console.log("Updated to the latest version. Run the script again to see it.")
+  } catch (error) {
+    console.warn(`Couldn't update the widget: ${error.message}`)
+  }
+}
+
+// Puts your settings, and the icon Scriptable saves at the top, into the new version.
+function withSettings(latest, current) {
+  for (const name of SETTINGS) {
+    const line = new RegExp(`^const ${name} = .*$`, "m")
+    const mine = current.match(line)
+    if (line.test(latest)) latest = mine ? latest.replace(line, () => mine[0]) : latest
+    else if (name === "url" || name === "UPDATE_URL") throw new Error(`the new version has no ${name} setting.`)
+  }
+  const icon = current.match(/^\/\/ Variables used by Scriptable\.\n\/\/.*\n\/\/.*\n/)
+  return (icon ? icon[0] : "") + latest
+}
+
+// Stops an update whose code is broken or incomplete, without running it.
+function checkCode(code) {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  try {
+    new AsyncFunction(code)
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error("the new version has a code error.")
+  }
+}
 
 // Returns { summary, stale, error }. Falls back to the last good summary when offline.
 async function loadSummary(input) {
